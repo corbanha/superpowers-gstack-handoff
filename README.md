@@ -77,6 +77,10 @@ gstack-handoff --help
 Nothing here modifies GStack or superpowers. It only reads GStack state and adds
 one routing rule to your CLAUDE.md.
 
+## Author
+
+Corban Anderson ([@corbanha](https://github.com/corbanha)) — <corban@corbanha.com>
+
 ## License
 
 Released into the public domain under [The Unlicense](LICENSE) — do anything you want with it, no conditions.
