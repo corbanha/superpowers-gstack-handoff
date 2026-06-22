@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# gstack-handoff — find the GStack design/spec artifacts for the current project
+# so a superpowers `writing-plans` session can continue from them.
+#
+# It resolves the GStack project dir the same way GStack itself does (slug from
+# the git remote, with cache + basename fallback), discovers the relevant design
+# docs, specs, CEO plans and review outputs, ranks them by recency, and decides
+# whether there is ONE clear candidate set or genuine ambiguity Claude should
+# resolve with the user.
+#
+# Output: JSON on stdout (default) or a human-readable summary (--human).
+# Exit status is ALWAYS 0 on a successful scan — "nothing found" is a result,
+# not an error. Non-zero only for usage/internal errors.
+#
+# Usage:
+#   gstack-handoff [--human] [--slug SLUG] [--state-root DIR] [--branch NAME]
+#                  [--recent-days N] [--all-projects]
+#
+# Flags:
+#   --human          Print a readable summary instead of JSON.
+#   --slug SLUG      Override the resolved project slug (e.g. cross-worktree).
+#   --state-root DIR Override the GStack state root (default: auto-resolved).
+#   --branch NAME    Override the git branch used for branch-scoped matching.
+#   --recent-days N  "Recent" window for the freshness signal (default: 14).
+#   --all-projects   When the current project's dir has nothing, scan sibling
+#                    project dirs too (off by default; can be noisy).
+set -u
+
+PROG="gstack-handoff"
+HUMAN=0
+OVERRIDE_SLUG=""
+OVERRIDE_STATE_ROOT=""
+OVERRIDE_BRANCH=""
+RECENT_DAYS=14
+ALL_PROJECTS=0
+
+die() { printf '%s: %s\n' "$PROG" "$1" >&2; exit 2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --human) HUMAN=1 ;;
+    --slug) shift; OVERRIDE_SLUG="${1:-}" ;;
+    --state-root) shift; OVERRIDE_STATE_ROOT="${1:-}" ;;
+    --branch) shift; OVERRIDE_BRANCH="${1:-}" ;;
+    --recent-days) shift; RECENT_DAYS="${1:-14}" ;;
+    --all-projects) ALL_PROJECTS=1 ;;
+    -h|--help)
+      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) die "unknown argument: $1 (try --help)" ;;
+  esac
+  shift
+done
+
+# ---------------------------------------------------------------------------
+# 1. Resolve state root (mirrors gstack-paths resolution chain).
+# ---------------------------------------------------------------------------
+resolve_state_root() {
+  if [ -n "$OVERRIDE_STATE_ROOT" ]; then printf '%s' "$OVERRIDE_STATE_ROOT"; return; fi
+  if [ -n "${GSTACK_HOME:-}" ]; then printf '%s' "$GSTACK_HOME"; return; fi
+  if [ -n "${CLAUDE_PLUGIN_DATA:-}" ] && printf '%s' "${CLAUDE_PLUGIN_ROOT:-}" | grep -qi gstack; then
+    printf '%s' "$CLAUDE_PLUGIN_DATA"; return
+  fi
+  if [ -n "${HOME:-}" ]; then printf '%s' "$HOME/.gstack"; return; fi
+  printf '%s' ".gstack"
+}
+STATE_ROOT="$(resolve_state_root)"
+
+# ---------------------------------------------------------------------------
+# 2. Resolve slug + branch. Prefer GStack's own helper for an exact match;
+#    fall back to a faithful reimplementation if it isn't on PATH.
+# ---------------------------------------------------------------------------
+sanitize() { printf '%s' "${1:-}" | tr -cd 'a-zA-Z0-9._-'; }
+
+SLUG=""
+BRANCH=""
+if [ -n "$OVERRIDE_SLUG" ]; then
+  SLUG="$(sanitize "$OVERRIDE_SLUG")"
+fi
+
+GSTACK_SLUG_BIN=""
+for cand in "$HOME/.claude/skills/gstack/bin/gstack-slug" "$(command -v gstack-slug 2>/dev/null || true)"; do
+  [ -n "$cand" ] && [ -x "$cand" ] && { GSTACK_SLUG_BIN="$cand"; break; }
+done
+
+if [ -z "$SLUG" ] && [ -n "$GSTACK_SLUG_BIN" ]; then
+  # gstack-slug emits SLUG=.. / BRANCH=.. lines; harvest both.
+  _slug_out="$("$GSTACK_SLUG_BIN" 2>/dev/null || true)"
+  SLUG="$(printf '%s\n' "$_slug_out" | sed -n 's/^SLUG=//p' | head -1)"
+  [ -z "$BRANCH" ] && BRANCH="$(printf '%s\n' "$_slug_out" | sed -n 's/^BRANCH=//p' | head -1)"
+fi
+
+if [ -z "$SLUG" ]; then
+  # Faithful fallback: git remote → owner-repo, else basename of cwd.
+  _remote="$(git remote get-url origin 2>/dev/null || true)"
+  if [ -n "$_remote" ]; then
+    _raw="$(printf '%s' "$_remote" | sed 's|.*[:/]\([^/]*/[^/]*\)\.git$|\1|;s|.*[:/]\([^/]*/[^/]*\)$|\1|' | tr '/' '-')"
+    SLUG="$(sanitize "$_raw")"
+  fi
+  [ -z "$SLUG" ] && SLUG="$(sanitize "$(basename "$PWD")")"
+fi
+
+if [ -n "$OVERRIDE_BRANCH" ]; then
+  BRANCH="$(sanitize "$OVERRIDE_BRANCH")"
+elif [ -z "$BRANCH" ]; then
+  BRANCH="$(sanitize "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)")"
+fi
+[ -z "$BRANCH" ] && BRANCH="unknown"
+
+PROJECT_DIR="$STATE_ROOT/projects/$SLUG"
+
+# ---------------------------------------------------------------------------
+# 3. Discover candidate artifacts within a project dir.
+#    Categories, in descending authority for "what to build":
+#      spec        — /spec archive (specs/*.md), carries issue frontmatter
+#      design      — office-hours design doc (*-design-*.md)
+#      ceo-plan    — accepted scope expansion + vision (ceo-plans/*.md)
+#      eng-review  — *-eng-review-*.md
+#      design-rev  — *-design-review-*.md
+#      decisions   — decisions.active.json (durable settled calls)
+# ---------------------------------------------------------------------------
+# mtime in epoch seconds, portable across BSD (stat -f) and GNU (stat -c).
+file_mtime() {
+  stat -f '%m' "$1" 2>/dev/null || stat -c '%Y' "$1" 2>/dev/null || echo 0
+}
+NOW="$(date +%s 2>/dev/null || echo 0)"
+RECENT_CUTOFF=$(( NOW - RECENT_DAYS * 86400 ))
+
+# json string escaper (handles the few chars that matter for paths/titles)
+jesc() {
+  printf '%s' "${1:-}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' \
+    | awk 'BEGIN{ORS=""} {gsub(/\r/,""); print} END{}'
+}
+
+# Accumulators (newline-delimited records: "category|path|mtime|branch_match")
+RECORDS=""
+
+SEEN_PATHS=""
+add_record() {
+  # $1 category  $2 path
+  [ -f "$2" ] || return 0
+  # dedupe: a file may match more than one discovery glob (e.g. a design doc
+  # caught by both *-design-*.md and *design*.md). Count it once.
+  case "
+${SEEN_PATHS}" in *"
+${2}|"*) return 0 ;; esac
+  SEEN_PATHS="${SEEN_PATHS}
+${2}|"
+  local m bm base
+  m="$(file_mtime "$2")"
+  base="$(basename "$2")"
+  # branch-match heuristic: filename contains the sanitized branch token
+  bm=0
+  if [ "$BRANCH" != "unknown" ] && printf '%s' "$base" | grep -q -- "$BRANCH"; then
+    bm=1
+  fi
+  RECORDS="${RECORDS}${1}|${2}|${m}|${bm}
+"
+}
+
+scan_project() {
+  local dir="$1"
+  [ -d "$dir" ] || return 0
+  local f
+  # spec archives
+  if [ -d "$dir/specs" ]; then
+    for f in "$dir"/specs/*.md; do [ -e "$f" ] && add_record spec "$f"; done
+  fi
+  # design docs
+  for f in "$dir"/*-design-*.md "$dir"/*design*.md; do
+    [ -e "$f" ] || continue
+    case "$(basename "$f")" in *review*) continue;; esac  # don't double-count *-design-review-*
+    add_record design "$f"
+  done
+  # ceo plans
+  if [ -d "$dir/ceo-plans" ]; then
+    for f in "$dir"/ceo-plans/*.md; do [ -e "$f" ] && add_record ceo-plan "$f"; done
+  fi
+  # review outputs
+  for f in "$dir"/*-eng-review-*.md; do [ -e "$f" ] && add_record eng-review "$f"; done
+  for f in "$dir"/*-design-review-*.md; do [ -e "$f" ] && add_record design-rev "$f"; done
+  # durable decisions
+  [ -f "$dir/decisions.active.json" ] && add_record decisions "$dir/decisions.active.json"
+}
+
+scan_project "$PROJECT_DIR"
+PRIMARY_HAD_RESULTS=0
+[ -n "$RECORDS" ] && PRIMARY_HAD_RESULTS=1
+
+# Optional widening when the primary project dir is empty.
+SIBLING_NOTE=""
+if [ "$PRIMARY_HAD_RESULTS" -eq 0 ] && [ "$ALL_PROJECTS" -eq 1 ] && [ -d "$STATE_ROOT/projects" ]; then
+  for d in "$STATE_ROOT"/projects/*/; do
+    [ "$d" = "$PROJECT_DIR/" ] && continue
+    scan_project "${d%/}"
+  done
+  SIBLING_NOTE="primary project dir empty; scanned sibling project dirs"
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Rank + classify. Newest gets the spotlight; we flag ambiguity when two
+#    design/spec artifacts are close in age (the user may have multiple).
+# ---------------------------------------------------------------------------
+# Sort records by mtime desc. Keep only existing categories.
+SORTED="$(printf '%s' "$RECORDS" | grep -v '^$' | sort -t'|' -k3,3nr || true)"
+
+COUNT_TOTAL=0
+COUNT_BUILDABLE=0   # spec or design — the artifacts that anchor a plan
+NEWEST_BUILD_MTIME=0
+SECOND_BUILD_MTIME=0
+while IFS='|' read -r cat path mtime bm; do
+  [ -z "${cat:-}" ] && continue
+  COUNT_TOTAL=$(( COUNT_TOTAL + 1 ))
+  case "$cat" in
+    spec|design)
+      COUNT_BUILDABLE=$(( COUNT_BUILDABLE + 1 ))
+      if [ "$NEWEST_BUILD_MTIME" -eq 0 ]; then
+        NEWEST_BUILD_MTIME="$mtime"
+      elif [ "$SECOND_BUILD_MTIME" -eq 0 ]; then
+        SECOND_BUILD_MTIME="$mtime"
+      fi
+      ;;
+  esac
+done <<EOF
+$SORTED
+EOF
+
+# Ambiguity: 2+ buildable anchors whose ages are within 3 days of each other,
+# OR a spec and a design doc both present (which is which the source of truth?).
+AMBIGUOUS=0
+AMBIGUITY_REASON=""
+if [ "$COUNT_BUILDABLE" -ge 2 ] && [ "$NEWEST_BUILD_MTIME" -gt 0 ] && [ "$SECOND_BUILD_MTIME" -gt 0 ]; then
+  _gap=$(( NEWEST_BUILD_MTIME - SECOND_BUILD_MTIME ))
+  if [ "$_gap" -lt $(( 3 * 86400 )) ]; then
+    AMBIGUOUS=1
+    AMBIGUITY_REASON="multiple recent design/spec artifacts within 3 days of each other — ask the user which to build from"
+  fi
+fi
+
+# Status verdict for Claude.
+if [ "$COUNT_TOTAL" -eq 0 ]; then
+  STATUS="none"
+elif [ "$AMBIGUOUS" -eq 1 ]; then
+  STATUS="ambiguous"
+else
+  STATUS="clear"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Emit.
+# ---------------------------------------------------------------------------
+human_age() {
+  local m="$1" delta
+  [ "$m" -le 0 ] 2>/dev/null && { echo "unknown"; return; }
+  delta=$(( NOW - m ))
+  if   [ "$delta" -lt 3600 ];   then echo "$(( delta/60 ))m ago"
+  elif [ "$delta" -lt 86400 ];  then echo "$(( delta/3600 ))h ago"
+  else echo "$(( delta/86400 ))d ago"; fi
+}
+
+if [ "$HUMAN" -eq 1 ]; then
+  printf 'GStack handoff scan\n'
+  printf '  slug:        %s\n' "$SLUG"
+  printf '  branch:      %s\n' "$BRANCH"
+  printf '  project dir: %s\n' "$PROJECT_DIR"
+  printf '  status:      %s\n' "$STATUS"
+  [ -n "$SIBLING_NOTE" ] && printf '  note:        %s\n' "$SIBLING_NOTE"
+  [ "$AMBIGUOUS" -eq 1 ] && printf '  ambiguity:   %s\n' "$AMBIGUITY_REASON"
+  if [ "$COUNT_TOTAL" -eq 0 ]; then
+    printf '\n  No GStack artifacts found for this project.\n'
+    printf '  If you meant a different project, re-run with --slug or --all-projects.\n'
+  else
+    printf '\n  Candidates (newest first):\n'
+    while IFS='|' read -r cat path mtime bm; do
+      [ -z "${cat:-}" ] && continue
+      mark=""; [ "$bm" = "1" ] && mark=" [branch match]"
+      printf '    %-11s %s  (%s)%s\n' "$cat" "$(basename "$path")" "$(human_age "$mtime")" "$mark"
+    done <<EOF
+$SORTED
+EOF
+  fi
+  exit 0
+fi
+
+# --- JSON output ---
+{
+  printf '{'
+  printf '"status":"%s",' "$STATUS"
+  printf '"slug":"%s",' "$(jesc "$SLUG")"
+  printf '"branch":"%s",' "$(jesc "$BRANCH")"
+  printf '"project_dir":"%s",' "$(jesc "$PROJECT_DIR")"
+  printf '"state_root":"%s",' "$(jesc "$STATE_ROOT")"
+  printf '"recent_days":%s,' "$RECENT_DAYS"
+  printf '"primary_had_results":%s,' "$PRIMARY_HAD_RESULTS"
+  if [ -n "$SIBLING_NOTE" ]; then printf '"note":"%s",' "$(jesc "$SIBLING_NOTE")"; fi
+  if [ "$AMBIGUOUS" -eq 1 ]; then printf '"ambiguity_reason":"%s",' "$(jesc "$AMBIGUITY_REASON")"; fi
+  printf '"count":%s,' "$COUNT_TOTAL"
+  printf '"buildable_count":%s,' "$COUNT_BUILDABLE"
+  printf '"candidates":['
+  first=1
+  while IFS='|' read -r cat path mtime bm; do
+    [ -z "${cat:-}" ] && continue
+    [ "$first" -eq 0 ] && printf ','
+    first=0
+    recent=false; [ "$mtime" -ge "$RECENT_CUTOFF" ] 2>/dev/null && recent=true
+    bmatch=false; [ "$bm" = "1" ] && bmatch=true
+    printf '{"category":"%s","path":"%s","filename":"%s","mtime":%s,"age":"%s","recent":%s,"branch_match":%s}' \
+      "$(jesc "$cat")" "$(jesc "$path")" "$(jesc "$(basename "$path")")" \
+      "$mtime" "$(human_age "$mtime")" "$recent" "$bmatch"
+  done <<EOF
+$SORTED
+EOF
+  printf ']'
+  printf '}'
+  printf '\n'
+}
+exit 0
