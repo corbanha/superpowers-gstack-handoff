@@ -79,4 +79,4 @@ one routing rule to your CLAUDE.md.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released into the public domain under [The Unlicense](LICENSE) — do anything you want with it, no conditions.
