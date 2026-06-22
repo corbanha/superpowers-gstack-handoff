@@ -1,0 +1,3 @@
+bin/gstack-handoff
+*.swp
+.DS_Store
