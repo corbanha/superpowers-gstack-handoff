@@ -30,8 +30,10 @@ run the standard skill (which expects a superpowers brainstorming spec).
 gstack-handoff
 ```
 
-(If it is not on `PATH`, call it by its install path, e.g.
-`~/dev-tools/superpowers-gstack-handoff/bin/gstack-handoff`.)
+(If `gstack-handoff` is not on `PATH`, it hasn't been installed yet. Tell the
+user: "The `gstack-handoff` CLI isn't on my PATH — run `./install.sh` from the
+superpowers-gstack-handoff repo, or tell me the path to `bin/gstack-handoff`."
+Then call it by the path they give. Do not guess an install location.)
 
 It resolves the GStack project dir the same way GStack does (slug from the git
 remote, with cache + basename fallback), discovers design/spec/review
